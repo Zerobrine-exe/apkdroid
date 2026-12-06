@@ -118,15 +118,31 @@ try {
         throw "apkdroid.exe not found. Put apkdroid.exe next to install.ps1 (see README: GitHub build), or run with -ReleaseUrl <link>, or install Rust and run again."
     }
 
-    # ---- 8. file association + cleanup ----
+    # QEMU needs SDL3.dll; scrcpy no longer used, but keep a copy if present.
+    if ((Test-Path "$tools\SDL3.dll") -and -not (Test-Path "$vm\qemu\SDL3.dll")) {
+        Copy-Item "$tools\SDL3.dll" "$vm\qemu\" -Force
+    }
+
+    # ---- 8. file association, start with tray, cleanup ----
     & $exe register
+    Get-Process apkdroid -ErrorAction SilentlyContinue | Stop-Process -Force
+    $startup = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup"
+    $s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $startup "apkdroid.lnk"))
+    $s.TargetPath = $exe
+    $s.Save()
+    $menu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Android Apps"
+    New-Item -ItemType Directory -Force $menu | Out-Null
+    $s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $menu "Android.lnk"))
+    $s.TargetPath = $exe
+    $s.Save()
+    Start-Process $exe
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
 
     Write-Host "`nInstalled to $root" -ForegroundColor Green
     if ($needRestart) {
         Write-Host "RESTART your PC now (Windows needs it once to finish enabling virtualization)." -ForegroundColor Yellow
     }
-    Write-Host "Next: after restart run  `"$exe`" firstrun  once. It shows the Android screen so you can enable USB debugging."
+    Write-Host "apkdroid is now in your tray (bottom-right, maybe under the ^ arrow). Right-click it > First-time setup (only needed once on a fresh install)."
 }
 catch {
     Write-Host "`nFAILED: $($_.Exception.Message)" -ForegroundColor Red
