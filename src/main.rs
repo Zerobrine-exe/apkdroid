@@ -1,28 +1,29 @@
-// apkdroid v2: a full Android system in a window, controlled from a tray icon.
+// apkdroid v3: a full Android system (VirtualBox, GPU graphics) controlled from a tray icon.
 //
 //  - Tray icon: left-click = show/hide Android. Hiding (or minimizing) PAUSES Android (0% CPU).
 //  - Double-click an .apk: installs it, adds a Start menu shortcut with the app's own icon.
 //  - Start menu shortcut: shows the Android window and opens that app.
-//  - Android starts only when needed; "Shut down" saves its state to disk and frees all RAM.
+//  - "Shut down Android" saves its state to disk and frees all its RAM.
 //
 // Files (created by install.ps1) in %LOCALAPPDATA%\apkdroid:
-//   apkdroid.exe, config.txt (RAM/CPU/etc), apkdroid.log, qemu.log
-//   vm\qemu\qemu-system-x86_64.exe, vm\android.qcow2, tools\adb.exe, tools\aapt2.exe
+//   apkdroid.exe, config.txt (RAM/CPU/graphics), apkdroid.log
+//   vm\android.vdi (the Android disk), tools\adb.exe, tools\aapt2.exe
 //
 // Command line (used by shortcuts and the .apk association):
 //   apkdroid.exe                 start the tray (or show Android if already running)
 //   apkdroid.exe install <apk>   install an APK
 //   apkdroid.exe app <package>   open an installed app
+//   apkdroid.exe setup           one-time: turn on USB debugging in Android
 //   apkdroid.exe register        add "Open with apkdroid" for .apk files
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::{
     env, fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
@@ -31,25 +32,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+const VM_NAME: &str = "apkdroid";
 const ADB_ADDR: &str = "127.0.0.1:5555";
-const QMP_ADDR: &str = "127.0.0.1:4444";
 const CTRL_ADDR: &str = "127.0.0.1:47800";
-const SNAP: &str = "apkdroid";
 
-const DEFAULT_CFG: &str = "# apkdroid settings. After changing, use tray > Shut down Android, then open it again.\n\
-ram_mb=3072\n\
+const DEFAULT_CFG: &str = "# apkdroid settings. Changes apply the next time Android starts\n\
+# (tray > Shut down Android, then open it again).\n\
+ram_mb=4096\n\
 cpus=auto\n\
-display=gtk,zoom-to-fit=on,window-close=off\n\
-resolution=1280x720\n\
+vram_mb=128\n\
+# graphics: vmsvga (3D, default), vboxsvga, vboxvga (no 3D; use if the screen stays black)\n\
+graphics=vmsvga\n\
+# accel3d: on uses your GPU (also integrated graphics). Set off if the screen is black or garbled.\n\
+accel3d=on\n\
 audio=on\n\
-accel=whpx,kernel-irqchip=off\n\
-cpu=qemu64,-svm\n\
 auto_shutdown_minutes=30\n";
 
-static VM: Mutex<Option<Child>> = Mutex::new(None);
 static OP: Mutex<()> = Mutex::new(());
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static SHOWN: AtomicBool = AtomicBool::new(false);
+static LIVE: AtomicBool = AtomicBool::new(false);
 static PAUSED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 // ---------------------------------------------------------------- helpers
@@ -105,32 +107,39 @@ fn ps_quote(s: &str) -> String {
     s.replace('\'', "''")
 }
 
+fn first_line(s: &str) -> String {
+    s.lines().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or("").to_string()
+}
+
 // ---------------------------------------------------------------- config
 
 struct Cfg {
     ram_mb: u32,
     cpus: u32,
-    display: String,
-    res: (u32, u32),
+    vram_mb: u32,
+    graphics: String,
+    accel3d: bool,
     audio: bool,
-    accel: String,
-    cpu: String,
     auto_shutdown_min: u64,
 }
 
 impl Cfg {
-    // Snapshots only work with identical hardware settings, so remember which settings made it.
+    // VirtualBox only allows hardware changes while Android is off, so remember what we applied.
     fn sig(&self) -> String {
         format!(
-            "{}|{}|{}|{}x{}|{}|{}|{}",
-            self.ram_mb, self.cpus, self.display, self.res.0, self.res.1, self.audio, self.accel, self.cpu
+            "{}|{}|{}|{}|{}|{}",
+            self.ram_mb, self.cpus, self.vram_mb, self.graphics, self.accel3d, self.audio
         )
     }
 }
 
 fn load_cfg() -> Cfg {
     let p = base().join("config.txt");
-    if !p.exists() {
+    let needs_default = match fs::read_to_string(&p) {
+        Ok(t) => !t.contains("vram_mb"), // missing, or written by an older version
+        Err(_) => true,
+    };
+    if needs_default {
         let _ = fs::write(&p, DEFAULT_CFG);
     }
     let text = fs::read_to_string(&p).unwrap_or_else(|_| DEFAULT_CFG.to_string());
@@ -140,235 +149,283 @@ fn load_cfg() -> Cfg {
             .filter(|l| !l.starts_with('#'))
             .find_map(|l| l.strip_prefix(&format!("{}=", key)).map(|v| v.trim().to_string()))
     };
-    let avail = thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(2);
+    let logical = thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(2);
     let cpus = match get("cpus").as_deref() {
-        None | Some("auto") => avail.min(4).max(2),
-        Some(v) => v.parse().unwrap_or(2),
+        None | Some("auto") => logical.clamp(2, 8),
+        Some(v) => v.parse().unwrap_or(2).max(1),
     };
-    let res = get("resolution")
-        .and_then(|r| {
-            let (w, h) = r.split_once('x')?;
-            Some((w.parse().ok()?, h.parse().ok()?))
-        })
-        .unwrap_or((1280, 720));
     Cfg {
-        ram_mb: get("ram_mb").and_then(|v| v.parse().ok()).unwrap_or(3072),
+        ram_mb: get("ram_mb").and_then(|v| v.parse().ok()).unwrap_or(4096),
         cpus,
-        display: get("display").unwrap_or_else(|| "gtk,zoom-to-fit=on,window-close=off".into()),
-        res,
+        vram_mb: get("vram_mb").and_then(|v| v.parse().ok()).unwrap_or(128),
+        graphics: get("graphics").unwrap_or_else(|| "vmsvga".into()),
+        accel3d: get("accel3d").map(|v| v != "off").unwrap_or(true),
         audio: get("audio").map(|v| v != "off").unwrap_or(true),
-        accel: get("accel").unwrap_or_else(|| "whpx,kernel-irqchip=off".into()),
-        cpu: get("cpu").unwrap_or_else(|| "qemu64,-svm".into()),
         auto_shutdown_min: get("auto_shutdown_minutes").and_then(|v| v.parse().ok()).unwrap_or(30),
     }
 }
 
-// ---------------------------------------------------------------- QEMU control
+// ---------------------------------------------------------------- VirtualBox control
+
+fn vbox_exe() -> PathBuf {
+    if let Ok(p) = env::var("VBOX_MSI_INSTALL_PATH") {
+        let c = PathBuf::from(p).join("VBoxManage.exe");
+        if c.exists() {
+            return c;
+        }
+    }
+    let pf = env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
+    PathBuf::from(pf).join("Oracle\\VirtualBox\\VBoxManage.exe")
+}
+
+// Runs VBoxManage. Returns (success, stdout + stderr).
+fn vbox(args: &[&str]) -> (bool, String) {
+    let mut c = Command::new(vbox_exe());
+    c.args(args);
+    no_window(&mut c).stdin(Stdio::null());
+    match c.output() {
+        Ok(o) => (
+            o.status.success(),
+            format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+        ),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+fn vm_state() -> String {
+    let (ok, out) = vbox(&["showvminfo", VM_NAME, "--machinereadable"]);
+    if !ok {
+        return "missing".into();
+    }
+    out.lines()
+        .find_map(|l| l.strip_prefix("VMState="))
+        .map(|v| v.trim().trim_matches('"').to_string())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn is_live(s: &str) -> bool {
+    matches!(
+        s,
+        "running" | "paused" | "starting" | "restoring" | "saving" | "stopping" | "livesnapshotting" | "onlinesnapshotting"
+    )
+}
 
 fn vm_alive() -> bool {
-    let mut g = VM.lock().unwrap_or_else(|e| e.into_inner());
-    match g.as_mut() {
-        Some(c) => matches!(c.try_wait(), Ok(None)),
-        None => false,
-    }
+    is_live(&vm_state())
 }
 
-fn vm_pid() -> u32 {
-    VM.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| c.id()).unwrap_or(0)
-}
-
-fn read_until(s: &mut TcpStream, needles: &[&str]) -> Option<String> {
-    let mut acc = String::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        match s.read(&mut buf) {
-            Ok(0) | Err(_) => return None,
-            Ok(n) => {
-                acc.push_str(&String::from_utf8_lossy(&buf[..n]));
-                if needles.iter().any(|x| acc.contains(x)) {
-                    return Some(acc);
-                }
-            }
+// Tries each form of one setting until VirtualBox accepts one (option names differ between versions).
+fn modvm(alts: &[&[&str]]) {
+    for alt in alts {
+        let mut a: Vec<&str> = vec!["modifyvm", VM_NAME];
+        a.extend_from_slice(alt);
+        let (ok, out) = vbox(&a);
+        if ok {
+            return;
         }
+        log(&format!("modifyvm {:?} failed: {}", alt, first_line(&out)));
     }
 }
 
-// Sends one QMP command and waits for its reply (events in between are ignored).
-fn qmp_cmd(cmd: &str, secs: u64) -> Option<String> {
-    let addr: SocketAddr = QMP_ADDR.parse().ok()?;
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(secs))).ok();
-    read_until(&mut s, &["\"QMP\""])?;
-    s.write_all(b"{\"execute\":\"qmp_capabilities\"}\n").ok()?;
-    read_until(&mut s, &["\"return\"", "\"error\""])?;
-    s.write_all(format!("{}\n", cmd).as_bytes()).ok()?;
-    read_until(&mut s, &["\"return\"", "\"error\""])
-}
-
-fn spawn_vm(cfg: &Cfg, use_snap: bool) -> Result<(), String> {
+fn create_vm() -> Result<(), String> {
     let vm = base().join("vm");
-    let exe = vm.join("qemu").join("qemu-system-x86_64.exe");
-    if !exe.exists() || !vm.join("android.qcow2").exists() {
-        return Err("Android files are missing. Run install.bat again.".into());
+    let vdi = vm.join("android.vdi");
+    if !vdi.exists() {
+        return Err("The Android disk is missing. Run install.bat again.".into());
     }
-    let mut c = Command::new(exe);
-    c.args(["-accel", &cfg.accel, "-machine", "q35", "-cpu", &cfg.cpu])
-        .args(["-m", &cfg.ram_mb.to_string(), "-smp", &cfg.cpus.to_string()])
-        .arg("-drive")
-        .arg(format!("file={},if=virtio,cache=writeback", vm.join("android.qcow2").display()))
-        .args(["-netdev", &format!("user,id=n0,hostfwd=tcp:127.0.0.1:5555-:5555")])
-        .args(["-device", "virtio-net-pci,netdev=n0"])
-        .args(["-device", &format!("VGA,edid=on,xres={},yres={}", cfg.res.0, cfg.res.1)])
-        .args(["-display", &cfg.display])
-        .args(["-device", "qemu-xhci", "-device", "usb-tablet"])
-        .args(["-qmp", &format!("tcp:{},server,nowait", QMP_ADDR)]);
-    if cfg.audio {
-        c.args(["-audiodev", "dsound,id=snd0", "-device", "intel-hda", "-device", "hda-duplex,audiodev=snd0"]);
-    }
-    if use_snap {
-        c.args(["-loadvm", SNAP]);
-    }
-    no_window(&mut c).stdin(Stdio::null()).stdout(Stdio::null());
-    match fs::File::create(base().join("qemu.log")) {
-        Ok(f) => {
-            c.stderr(Stdio::from(f));
-        }
-        Err(_) => {
-            c.stderr(Stdio::null());
+    let folder = vm.join("vbox");
+    let _ = fs::create_dir_all(&folder);
+    let folder_s = folder.to_string_lossy().to_string();
+    let vdi_s = vdi.to_string_lossy().to_string();
+
+    let mut created = false;
+    'outer: for os in ["Linux26_64", "Linux_64", "Other_64"] {
+        for with_arch in [true, false] {
+            let mut a: Vec<&str> = vec!["createvm", "--name", VM_NAME, "--ostype", os, "--basefolder", &folder_s, "--register"];
+            if with_arch {
+                a.extend(["--platform-architecture", "x86"]);
+            }
+            let (ok, out) = vbox(&a);
+            if ok {
+                created = true;
+                break 'outer;
+            }
+            log(&format!("createvm ({}, arch={}) failed: {}", os, with_arch, first_line(&out)));
         }
     }
-    let child = c.spawn().map_err(|e| format!("Could not start QEMU: {}", e))?;
-    *VM.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+    if !created {
+        return Err("VirtualBox could not create the Android machine (see apkdroid.log).".into());
+    }
+    let (ok, out) = vbox(&[
+        "storagectl", VM_NAME, "--name", "SATA", "--add", "sata", "--controller", "IntelAhci", "--portcount", "1",
+    ]);
+    if !ok {
+        return Err(format!("storagectl failed: {}", first_line(&out)));
+    }
+    let (ok, out) = vbox(&[
+        "storageattach", VM_NAME, "--storagectl", "SATA", "--port", "0", "--device", "0", "--type", "hdd", "--medium", &vdi_s,
+    ]);
+    if !ok {
+        return Err(format!("Could not attach the Android disk: {}", first_line(&out)));
+    }
+    vbox(&["setextradata", "global", "GUI/SuppressMessages", "all"]);
+    vbox(&["setextradata", VM_NAME, "GUI/LastCloseAction", "SaveState"]);
     Ok(())
 }
 
-// Starts QEMU and waits until Android has booted. quiet = keep the window hidden.
-fn boot(cfg: &Cfg, use_snap: bool, quiet: bool) -> Result<(), String> {
-    spawn_vm(cfg, use_snap)?;
-    let t = Instant::now();
-    let mut hidden = false;
-    loop {
-        if !vm_alive() {
-            return Err("QEMU stopped while starting (see qemu.log in the apkdroid folder)".into());
+fn apply_settings(cfg: &Cfg) {
+    let ram = cfg.ram_mb.to_string();
+    let cpus = cfg.cpus.to_string();
+    let vram = cfg.vram_mb.to_string();
+    let gfx = match cfg.graphics.as_str() {
+        "vboxvga" | "vboxsvga" | "vmsvga" => cfg.graphics.clone(),
+        _ => "vmsvga".to_string(),
+    };
+    let on_off = |b: bool| if b { "on" } else { "off" };
+    modvm(&[&["--memory", &ram]]);
+    modvm(&[&["--cpus", &cpus]]);
+    modvm(&[&["--vram", &vram]]);
+    modvm(&[&["--graphicscontroller", &gfx]]);
+    modvm(&[&["--accelerate-3d", on_off(cfg.accel3d)], &["--accelerate3d", on_off(cfg.accel3d)]]);
+    modvm(&[&["--ioapic", "on"]]);
+    modvm(&[&["--nic1", "nat"]]);
+    modvm(&[&["--nic-type1", "82540EM"], &["--nictype1", "82540EM"]]);
+    // Port 5555 on this PC reaches Android's adb. Remove any old rule first, then add it.
+    modvm(&[&["--nat-pf1", "delete", "adb"], &["--natpf1", "delete", "adb"]]);
+    modvm(&[
+        &["--nat-pf1", "adb,tcp,127.0.0.1,5555,,5555"],
+        &["--natpf1", "adb,tcp,127.0.0.1,5555,,5555"],
+    ]);
+    modvm(&[&["--usb-ohci", "on"], &["--usbohci", "on"], &["--usb", "on"]]);
+    modvm(&[&["--mouse", "usbtablet"]]);
+    if cfg.audio {
+        modvm(&[
+            &["--audio-enabled", "on", "--audio-driver", "default", "--audio-controller", "ac97"],
+            &["--audio", "dsound", "--audiocontroller", "ac97"],
+        ]);
+    } else {
+        modvm(&[&["--audio-enabled", "off"], &["--audio", "none"]]);
+    }
+}
+
+// Creates the machine on first use, and applies settings when they changed (only possible while off).
+fn configure_vm(cfg: &Cfg) -> Result<(), String> {
+    if !vbox_exe().exists() {
+        return Err("VirtualBox is not installed. Run install.bat again.".into());
+    }
+    let mut st = vm_state();
+    if st == "missing" {
+        create_vm()?;
+        st = vm_state();
+    }
+    if is_live(&st) {
+        return Ok(());
+    }
+    let sigfile = base().join("vm").join("vm_config.sig");
+    let want = cfg.sig();
+    if fs::read_to_string(&sigfile).map(|s| s == want).unwrap_or(false) {
+        return Ok(());
+    }
+    if st == "saved" || st == "aborted-saved" {
+        vbox(&["discardstate", VM_NAME]); // settings can't change while a saved state exists
+    }
+    apply_settings(cfg);
+    let _ = fs::write(&sigfile, want);
+    Ok(())
+}
+
+// Starts Android (or resumes it) and waits until it has booted. quiet = keep the window hidden.
+fn ensure_vm(quiet: bool) -> Result<(), String> {
+    let cfg = load_cfg();
+    configure_vm(&cfg)?;
+    let st = vm_state();
+    if st == "running" {
+        LIVE.store(true, Ordering::SeqCst);
+        return Ok(());
+    }
+    if st == "paused" {
+        vbox(&["controlvm", VM_NAME, "resume"]);
+        PAUSED.store(false, Ordering::SeqCst);
+        LIVE.store(true, Ordering::SeqCst);
+        adb_connect();
+        return Ok(());
+    }
+    PAUSED.store(false, Ordering::SeqCst);
+    if !is_live(&st) {
+        SHOWN.store(!quiet, Ordering::SeqCst);
+        let (ok, out) = vbox(&["startvm", VM_NAME, "--type", "gui"]);
+        if !ok {
+            SHOWN.store(false, Ordering::SeqCst);
+            return Err(format!("VirtualBox could not start Android: {}", first_line(&out)));
         }
+    }
+    LIVE.store(true, Ordering::SeqCst);
+    let t = Instant::now();
+    let mut hidden = !quiet;
+    loop {
         if quiet && !hidden {
-            let h = win::find_window(vm_pid());
+            let h = win::find_window(VM_NAME);
             if h != 0 {
                 win::show(h, 0);
                 hidden = true;
             }
         }
+        if t.elapsed() > Duration::from_secs(5) && !vm_alive() {
+            SHOWN.store(false, Ordering::SeqCst);
+            LIVE.store(false, Ordering::SeqCst);
+            return Err("Android stopped while starting (see apkdroid.log)".into());
+        }
         adb_connect();
         if adb(&["shell", "getprop", "sys.boot_completed"]).trim() == "1" {
             return Ok(());
         }
-        if t.elapsed() > Duration::from_secs(180) {
-            return Err("Android did not finish starting in 3 minutes".into());
+        if t.elapsed() > Duration::from_secs(240) {
+            SHOWN.store(false, Ordering::SeqCst);
+            return Err("Android did not finish starting in 4 minutes".into());
         }
-        thread::sleep(Duration::from_millis(800));
+        thread::sleep(Duration::from_millis(1000));
     }
-}
-
-fn kill_vm() {
-    let mut g = VM.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(c) = g.as_mut() {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
-    *g = None;
-}
-
-fn ensure_vm(quiet: bool) -> Result<(), String> {
-    if vm_alive() {
-        return Ok(());
-    }
-    let cfg = load_cfg();
-    let marker = base().join("vm").join("has_snapshot");
-    let use_snap = fs::read_to_string(&marker).map(|s| s == cfg.sig()).unwrap_or(false);
-    PAUSED.store(false, Ordering::SeqCst);
-    SHOWN.store(!quiet, Ordering::SeqCst);
-    let mut result = boot(&cfg, use_snap, quiet);
-    if result.is_err() && use_snap {
-        log("saved state could not be restored, starting fresh");
-        kill_vm();
-        let _ = fs::remove_file(&marker);
-        result = boot(&cfg, false, quiet);
-    }
-    if let Err(e) = &result {
-        kill_vm();
-        SHOWN.store(false, Ordering::SeqCst);
-        return Err(e.clone());
-    }
-    // A saved state is only valid once, so forget it now that we booted from it.
-    let _ = fs::remove_file(&marker);
-    Ok(())
 }
 
 // ---------------------------------------------------------------- operations (call with OP held)
 
-fn resume_if_paused() {
-    if PAUSED.load(Ordering::SeqCst) && vm_alive() {
-        qmp_cmd("{\"execute\":\"cont\"}", 10);
-        PAUSED.store(false, Ordering::SeqCst);
-    }
-}
-
 fn show_inner() -> Result<(), String> {
     ensure_vm(false)?;
-    resume_if_paused();
-    let h = win::find_window(vm_pid());
+    let h = win::find_window(VM_NAME);
     if h != 0 {
         win::show(h, 5); // SW_SHOW
         win::show(h, 9); // SW_RESTORE
         win::foreground(h);
     }
+    PAUSED.store(false, Ordering::SeqCst);
     SHOWN.store(true, Ordering::SeqCst);
     Ok(())
 }
 
 fn pause_inner() {
-    if !vm_alive() || PAUSED.load(Ordering::SeqCst) {
-        return;
-    }
-    let h = win::find_window(vm_pid());
+    let h = win::find_window(VM_NAME);
     if h != 0 {
         win::show(h, 0); // SW_HIDE
     }
-    qmp_cmd("{\"execute\":\"stop\"}", 10);
-    PAUSED.store(true, Ordering::SeqCst);
     SHOWN.store(false, Ordering::SeqCst);
-    *PAUSED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    if vm_state() == "running" {
+        vbox(&["controlvm", VM_NAME, "pause"]);
+        PAUSED.store(true, Ordering::SeqCst);
+        *PAUSED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
 }
 
 fn shutdown_inner() {
-    if !vm_alive() {
-        *VM.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        return;
-    }
-    let cfg = load_cfg();
-    let marker = base().join("vm").join("has_snapshot");
-    let _ = fs::remove_file(&marker);
-    let reply = qmp_cmd(
-        &format!(
-            "{{\"execute\":\"human-monitor-command\",\"arguments\":{{\"command-line\":\"savevm {}\"}}}}",
-            SNAP
-        ),
-        300,
-    );
-    let ok = reply.as_deref().map(|r| r.contains("\"return\": \"\"")).unwrap_or(false);
-    if ok {
-        let _ = fs::write(&marker, cfg.sig());
-    } else {
-        log(&format!("could not save state: {:?}", reply));
-    }
-    qmp_cmd("{\"execute\":\"quit\"}", 10);
-    let t = Instant::now();
-    while vm_alive() && t.elapsed() < Duration::from_secs(10) {
-        thread::sleep(Duration::from_millis(200));
-    }
-    kill_vm();
-    PAUSED.store(false, Ordering::SeqCst);
+    LIVE.store(false, Ordering::SeqCst);
     SHOWN.store(false, Ordering::SeqCst);
+    PAUSED.store(false, Ordering::SeqCst);
+    if vm_alive() {
+        let (ok, out) = vbox(&["controlvm", VM_NAME, "savestate"]);
+        if !ok {
+            log(&format!("savestate failed: {}", first_line(&out)));
+            vbox(&["controlvm", VM_NAME, "poweroff"]);
+        }
+    }
     let mut c = Command::new(adb_exe());
     c.arg("kill-server");
     run_out(&mut c);
@@ -380,18 +437,31 @@ fn setup_inner() -> Result<(), String> {
         shutdown_inner();
     }
     let cfg = load_cfg();
-    let _ = fs::remove_file(base().join("vm").join("has_snapshot"));
-    spawn_vm(&cfg, false)?;
+    configure_vm(&cfg)?;
+    if vm_state() == "saved" {
+        vbox(&["discardstate", VM_NAME]);
+    }
+    let (ok, out) = vbox(&["startvm", VM_NAME, "--type", "gui"]);
+    if !ok {
+        return Err(format!("VirtualBox could not start Android: {}", first_line(&out)));
+    }
+    LIVE.store(true, Ordering::SeqCst);
     SHOWN.store(true, Ordering::SeqCst);
-    win::balloon("apkdroid setup", "Android is starting. Turn on USB debugging (Settings > Developer options) and tap Always allow.");
+    win::balloon(
+        "apkdroid setup",
+        "Android is starting. Turn on USB debugging (Settings > Developer options) and tap Always allow.",
+    );
     let t = Instant::now();
     loop {
         if !vm_alive() {
             SHOWN.store(false, Ordering::SeqCst);
+            LIVE.store(false, Ordering::SeqCst);
             return Err("Android window was closed before setup finished. Run setup again from the tray menu.".into());
         }
         adb_connect();
-        let devices = run_out(Command::new(adb_exe()).arg("devices"));
+        let mut c = Command::new(adb_exe());
+        c.arg("devices");
+        let devices = run_out(&mut c);
         if devices.lines().any(|l| l.starts_with(ADB_ADDR) && l.trim_end().ends_with("device")) {
             break;
         }
@@ -408,6 +478,7 @@ fn setup_inner() -> Result<(), String> {
 
 fn app_inner(pkg: &str) -> Result<(), String> {
     show_inner()?;
+    adb_connect();
     adb(&["shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"]);
     Ok(())
 }
@@ -418,7 +489,7 @@ fn install_inner(apk: &str) -> Result<(), String> {
     }
     let was_shown = SHOWN.load(Ordering::SeqCst) && vm_alive();
     ensure_vm(!was_shown)?;
-    resume_if_paused();
+    adb_connect();
 
     let mut c = Command::new(base().join("tools").join("aapt2.exe"));
     c.args(["dump", "badging", apk]);
@@ -567,8 +638,8 @@ fn cmd_exit() {
     win::remove_tray();
     std::process::exit(0);
 }
-fn open_log() {
-    let _ = Command::new("notepad").arg(base().join("apkdroid.log")).spawn();
+fn open_in_notepad(file: &str) {
+    let _ = Command::new("notepad").arg(base().join(file)).spawn();
 }
 
 fn dispatch(cmd: &str, arg: &str) {
@@ -592,9 +663,10 @@ fn on_tray_event(id: u32) {
         10 => cmd_show(),
         11 => cmd_pause(),
         12 => cmd_shutdown(),
-        13 => open_log(),
+        13 => open_in_notepad("apkdroid.log"),
         14 => cmd_exit(),
         15 => dispatch("setup", ""),
+        16 => open_in_notepad("config.txt"),
         _ => {}
     });
 }
@@ -603,38 +675,45 @@ fn on_tray_event(id: u32) {
 
 fn poll_loop() {
     let auto_min = load_cfg().auto_shutdown_min;
+    let mut tick: u32 = 0;
     loop {
         thread::sleep(Duration::from_millis(300));
+        tick = tick.wrapping_add(1);
         let _g = match OP.try_lock() {
             Ok(g) => g,
             Err(_) => continue, // an operation is running
         };
-        let has_child = VM.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-        if has_child && !vm_alive() {
-            *VM.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            PAUSED.store(false, Ordering::SeqCst);
+        // Minimized = switched back to Windows = pause Android.
+        if SHOWN.load(Ordering::SeqCst) && !PAUSED.load(Ordering::SeqCst) {
+            let h = win::find_window(VM_NAME);
+            if h != 0 && win::is_iconic(h) {
+                pause_inner();
+                continue;
+            }
+        }
+        if tick % 10 != 0 {
+            continue;
+        }
+        let st = vm_state();
+        let now = is_live(&st);
+        if LIVE.load(Ordering::SeqCst) && !now {
+            LIVE.store(false, Ordering::SeqCst);
             SHOWN.store(false, Ordering::SeqCst);
-            log("Android stopped on its own");
+            PAUSED.store(false, Ordering::SeqCst);
+            log(&format!("Android stopped on its own (state: {})", st));
             win::balloon("apkdroid", "Android stopped. Click the tray icon to start it again.");
             continue;
         }
-        if !has_child {
-            continue;
+        if now {
+            LIVE.store(true, Ordering::SeqCst);
         }
-        if PAUSED.load(Ordering::SeqCst) {
-            if auto_min > 0 {
-                let since = *PAUSED_AT.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(t) = since {
-                    if t.elapsed() > Duration::from_secs(auto_min * 60) {
-                        log("auto shutdown after idle");
-                        shutdown_inner();
-                    }
+        if st == "paused" && auto_min > 0 {
+            let since = *PAUSED_AT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = since {
+                if t.elapsed() > Duration::from_secs(auto_min * 60) {
+                    log("auto shutdown after idle");
+                    shutdown_inner();
                 }
-            }
-        } else if SHOWN.load(Ordering::SeqCst) {
-            let h = win::find_window(vm_pid());
-            if h != 0 && win::is_iconic(h) {
-                pause_inner(); // minimized = switch back to Windows = pause Android
             }
         }
     }
@@ -658,10 +737,14 @@ fn send(cmd: &str, arg: &str) -> bool {
 }
 
 fn run_tray(listener: TcpListener, cmd: String, arg: String) {
-    // If an earlier run crashed and left Android running, close it so we start clean.
-    if qmp_cmd("{\"execute\":\"quit\"}", 3).is_some() {
-        log("closed a leftover Android window");
-    }
+    // If an earlier run crashed and left Android running, put it away so we start clean.
+    thread::spawn(|| {
+        let _g = OP.lock().unwrap_or_else(|e| e.into_inner());
+        if vm_alive() {
+            log("closing Android left over from an earlier run");
+            shutdown_inner();
+        }
+    });
     thread::spawn(move || {
         for s in listener.incoming().flatten() {
             thread::spawn(move || handle_conn(s));
@@ -812,7 +895,6 @@ mod win {
         fn SetForegroundWindow(h: Hwnd) -> i32;
         fn LoadIconW(inst: isize, name: *const u16) -> isize;
         fn EnumWindows(cb: Option<unsafe extern "system" fn(Hwnd, isize) -> i32>, l: isize) -> i32;
-        fn GetWindowThreadProcessId(h: Hwnd, pid: *mut u32) -> u32;
         fn GetWindowTextW(h: Hwnd, buf: *mut u16, max: i32) -> i32;
         fn ShowWindow(h: Hwnd, cmd: i32) -> i32;
         fn IsIconic(h: Hwnd) -> i32;
@@ -857,6 +939,7 @@ mod win {
         AppendMenuW(m, 0, 12, w("Shut down Android (save and free memory)").as_ptr());
         AppendMenuW(m, 0x800, 0, null());
         AppendMenuW(m, 0, 15, w("First-time setup (USB debugging)").as_ptr());
+        AppendMenuW(m, 0, 16, w("Open settings (RAM, CPU, graphics)").as_ptr());
         AppendMenuW(m, 0, 13, w("Open log").as_ptr());
         AppendMenuW(m, 0, 14, w("Exit").as_ptr());
         let mut p = Point { x: 0, y: 0 };
@@ -943,17 +1026,17 @@ mod win {
     }
 
     struct Find {
-        pid: u32,
+        name: String,
         found: Hwnd,
     }
     unsafe extern "system" fn enum_cb(h: Hwnd, l: isize) -> i32 {
         let f = &mut *(l as *mut Find);
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(h, &mut pid);
-        if pid == f.pid {
-            let mut buf = [0u16; 64];
-            let n = GetWindowTextW(h, buf.as_mut_ptr(), 64);
-            if n >= 4 && String::from_utf16_lossy(&buf[..n as usize]).starts_with("QEMU") {
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(h, buf.as_mut_ptr(), 256);
+        if n > 0 {
+            let t = String::from_utf16_lossy(&buf[..n as usize]);
+            // VirtualBox titles its window "<machine name> [Running] - Oracle VirtualBox".
+            if t.contains("VirtualBox") && t.contains(&f.name) {
                 f.found = h;
                 return 0; // stop
             }
@@ -961,11 +1044,8 @@ mod win {
         1
     }
 
-    pub fn find_window(pid: u32) -> isize {
-        if pid == 0 {
-            return 0;
-        }
-        let mut f = Find { pid, found: 0 };
+    pub fn find_window(name: &str) -> isize {
+        let mut f = Find { name: name.to_string(), found: 0 };
         unsafe {
             EnumWindows(Some(enum_cb), &mut f as *mut Find as isize);
         }
@@ -996,7 +1076,7 @@ mod win {
     }
     pub fn remove_tray() {}
     pub fn balloon(_t: &str, _m: &str) {}
-    pub fn find_window(_pid: u32) -> isize {
+    pub fn find_window(_name: &str) -> isize {
         0
     }
     pub fn is_iconic(_h: isize) -> bool {
