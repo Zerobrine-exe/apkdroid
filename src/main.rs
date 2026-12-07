@@ -1,19 +1,19 @@
-// apkdroid v3: a full Android system (VirtualBox, GPU graphics) controlled from a tray icon.
+// apkdroid v4: Google's Android Emulator (GPU graphics, Play Store) controlled from a tray icon.
 //
-//  - Tray icon: left-click = show/hide Android. Hiding (or minimizing) PAUSES Android (0% CPU).
+//  - Tray icon: left-click = show/hide Android. Hiding (or minimizing) PAUSES Android.
 //  - Double-click an .apk: installs it, adds a Start menu shortcut with the app's own icon.
 //  - Start menu shortcut: shows the Android window and opens that app.
-//  - "Shut down Android" saves its state to disk and frees all its RAM.
+//  - "Shut down Android" saves a snapshot (fast next start) and frees all its RAM.
+//  - Esc = Back, F2 = Home, F3 = Recent apps while the Android window is in front.
 //
 // Files (created by install.ps1) in %LOCALAPPDATA%\apkdroid:
-//   apkdroid.exe, config.txt (RAM/CPU/graphics), apkdroid.log
-//   vm\android.vdi (the Android disk), tools\adb.exe, tools\aapt2.exe
+//   apkdroid.exe, config.txt (RAM/CPU/graphics), apkdroid.log, emulator.log
+//   sdk\ (emulator, platform-tools, Android system image), avd\ (the Android device), tools\aapt2.exe
 //
 // Command line (used by shortcuts and the .apk association):
 //   apkdroid.exe                 start the tray (or show Android if already running)
 //   apkdroid.exe install <apk>   install an APK
 //   apkdroid.exe app <package>   open an installed app
-//   apkdroid.exe setup           one-time: turn on USB debugging in Android
 //   apkdroid.exe register        add "Open with apkdroid" for .apk files
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -23,7 +23,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
@@ -32,23 +32,22 @@ use std::{
     time::{Duration, Instant},
 };
 
-const VM_NAME: &str = "apkdroid";
-const ADB_ADDR: &str = "127.0.0.1:5555";
+const VM_NAME: &str = "apkdroid"; // also the AVD name; used to find the emulator window
+const EMU_PORT: &str = "5554";
+const EMU_SERIAL: &str = "emulator-5554";
 const CTRL_ADDR: &str = "127.0.0.1:47800";
 
 const DEFAULT_CFG: &str = "# apkdroid settings. Changes apply the next time Android starts\n\
 # (tray > Shut down Android, then open it again).\n\
 ram_mb=4096\n\
 cpus=auto\n\
-vram_mb=128\n\
-# graphics: vmsvga (3D, default), vboxsvga, vboxvga (no 3D; use if the screen stays black)\n\
-graphics=vmsvga\n\
-# accel3d: on uses your GPU (also integrated graphics). Set off if the screen is black or garbled.\n\
-accel3d=on\n\
+# gpu: auto (uses your GPU, default), host, angle, swiftshader_indirect (CPU, slow; use if the screen is black)\n\
+gpu=auto\n\
 audio=on\n\
 auto_shutdown_minutes=30\n";
 
 static OP: Mutex<()> = Mutex::new(());
+static CHILD: Mutex<Option<Child>> = Mutex::new(None);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static SHOWN: AtomicBool = AtomicBool::new(false);
 static LIVE: AtomicBool = AtomicBool::new(false);
@@ -89,26 +88,34 @@ fn run_out(cmd: &mut Command) -> String {
     }
 }
 
+fn sdk() -> PathBuf {
+    base().join("sdk")
+}
+fn emulator_exe() -> PathBuf {
+    sdk().join("emulator").join("emulator.exe")
+}
 fn adb_exe() -> PathBuf {
-    base().join("tools").join("adb.exe")
+    let p = sdk().join("platform-tools").join("adb.exe");
+    if p.exists() {
+        p
+    } else {
+        base().join("tools").join("adb.exe")
+    }
 }
 fn adb(args: &[&str]) -> String {
     let mut c = Command::new(adb_exe());
-    c.args(["-s", ADB_ADDR]).args(args);
+    c.args(["-s", EMU_SERIAL]).args(args);
     run_out(&mut c)
 }
-fn adb_connect() {
-    let mut c = Command::new(adb_exe());
-    c.args(["connect", ADB_ADDR]);
-    run_out(&mut c);
+// Emulator console commands, e.g. adb_emu(&["avd", "stop"]). adb handles the console login.
+fn adb_emu(args: &[&str]) -> String {
+    let mut a: Vec<&str> = vec!["emu"];
+    a.extend_from_slice(args);
+    adb(&a)
 }
 
 fn ps_quote(s: &str) -> String {
     s.replace('\'', "''")
-}
-
-fn first_line(s: &str) -> String {
-    s.lines().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or("").to_string()
 }
 
 // ---------------------------------------------------------------- config
@@ -116,27 +123,15 @@ fn first_line(s: &str) -> String {
 struct Cfg {
     ram_mb: u32,
     cpus: u32,
-    vram_mb: u32,
-    graphics: String,
-    accel3d: bool,
+    gpu: String,
     audio: bool,
     auto_shutdown_min: u64,
-}
-
-impl Cfg {
-    // VirtualBox only allows hardware changes while Android is off, so remember what we applied.
-    fn sig(&self) -> String {
-        format!(
-            "{}|{}|{}|{}|{}|{}",
-            self.ram_mb, self.cpus, self.vram_mb, self.graphics, self.accel3d, self.audio
-        )
-    }
 }
 
 fn load_cfg() -> Cfg {
     let p = base().join("config.txt");
     let needs_default = match fs::read_to_string(&p) {
-        Ok(t) => !t.contains("vram_mb"), // missing, or written by an older version
+        Ok(t) => !t.contains("gpu="), // missing, or written by an older version
         Err(_) => true,
     };
     if needs_default {
@@ -151,213 +146,97 @@ fn load_cfg() -> Cfg {
     };
     let logical = thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(2);
     let cpus = match get("cpus").as_deref() {
-        None | Some("auto") => logical.clamp(2, 8),
+        None | Some("auto") => logical.clamp(2, 4),
         Some(v) => v.parse().unwrap_or(2).max(1),
     };
     Cfg {
-        ram_mb: get("ram_mb").and_then(|v| v.parse().ok()).unwrap_or(4096),
+        ram_mb: get("ram_mb").and_then(|v| v.parse().ok()).unwrap_or(4096).clamp(1536, 8192),
         cpus,
-        vram_mb: get("vram_mb").and_then(|v| v.parse().ok()).unwrap_or(128),
-        graphics: get("graphics").unwrap_or_else(|| "vmsvga".into()),
-        accel3d: get("accel3d").map(|v| v != "off").unwrap_or(true),
+        gpu: get("gpu").unwrap_or_else(|| "auto".into()),
         audio: get("audio").map(|v| v != "off").unwrap_or(true),
         auto_shutdown_min: get("auto_shutdown_minutes").and_then(|v| v.parse().ok()).unwrap_or(30),
     }
 }
 
-// ---------------------------------------------------------------- VirtualBox control
-
-fn vbox_exe() -> PathBuf {
-    if let Ok(p) = env::var("VBOX_MSI_INSTALL_PATH") {
-        let c = PathBuf::from(p).join("VBoxManage.exe");
-        if c.exists() {
-            return c;
-        }
-    }
-    let pf = env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
-    PathBuf::from(pf).join("Oracle\\VirtualBox\\VBoxManage.exe")
-}
-
-// Runs VBoxManage. Returns (success, stdout + stderr).
-fn vbox(args: &[&str]) -> (bool, String) {
-    let mut c = Command::new(vbox_exe());
-    c.args(args);
-    no_window(&mut c).stdin(Stdio::null());
-    match c.output() {
-        Ok(o) => (
-            o.status.success(),
-            format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
-        ),
-        Err(e) => (false, e.to_string()),
-    }
-}
-
-fn vm_state() -> String {
-    let (ok, out) = vbox(&["showvminfo", VM_NAME, "--machinereadable"]);
-    if !ok {
-        return "missing".into();
-    }
-    out.lines()
-        .find_map(|l| l.strip_prefix("VMState="))
-        .map(|v| v.trim().trim_matches('"').to_string())
-        .unwrap_or_else(|| "unknown".into())
-}
-
-fn is_live(s: &str) -> bool {
-    matches!(
-        s,
-        "running" | "paused" | "starting" | "restoring" | "saving" | "stopping" | "livesnapshotting" | "onlinesnapshotting"
-    )
-}
+// ---------------------------------------------------------------- emulator control
 
 fn vm_alive() -> bool {
-    is_live(&vm_state())
-}
-
-// Tries each form of one setting until VirtualBox accepts one (option names differ between versions).
-fn modvm(alts: &[&[&str]]) {
-    for alt in alts {
-        let mut a: Vec<&str> = vec!["modifyvm", VM_NAME];
-        a.extend_from_slice(alt);
-        let (ok, out) = vbox(&a);
-        if ok {
-            return;
-        }
-        log(&format!("modifyvm {:?} failed: {}", alt, first_line(&out)));
+    let mut g = CHILD.lock().unwrap_or_else(|e| e.into_inner());
+    match g.as_mut() {
+        Some(c) => matches!(c.try_wait(), Ok(None)),
+        None => false,
     }
 }
 
-fn create_vm() -> Result<(), String> {
-    let vm = base().join("vm");
-    let vdi = vm.join("android.vdi");
-    if !vdi.exists() {
-        return Err("The Android disk is missing. Run install.bat again.".into());
+fn spawn_emulator(cfg: &Cfg) -> Result<(), String> {
+    let exe = emulator_exe();
+    if !exe.exists() || !base().join("avd").join("apkdroid.ini").exists() {
+        return Err("Android is not installed yet. Run install.bat again.".into());
     }
-    let folder = vm.join("vbox");
-    let _ = fs::create_dir_all(&folder);
-    let folder_s = folder.to_string_lossy().to_string();
-    let vdi_s = vdi.to_string_lossy().to_string();
-
-    let mut created = false;
-    'outer: for os in ["Linux26_64", "Linux_64", "Other_64"] {
-        for with_arch in [true, false] {
-            let mut a: Vec<&str> = vec!["createvm", "--name", VM_NAME, "--ostype", os, "--basefolder", &folder_s, "--register"];
-            if with_arch {
-                a.extend(["--platform-architecture", "x86"]);
-            }
-            let (ok, out) = vbox(&a);
-            if ok {
-                created = true;
-                break 'outer;
-            }
-            log(&format!("createvm ({}, arch={}) failed: {}", os, with_arch, first_line(&out)));
-        }
-    }
-    if !created {
-        return Err("VirtualBox could not create the Android machine (see apkdroid.log).".into());
-    }
-    let (ok, out) = vbox(&[
-        "storagectl", VM_NAME, "--name", "SATA", "--add", "sata", "--controller", "IntelAhci", "--portcount", "1",
-    ]);
-    if !ok {
-        return Err(format!("storagectl failed: {}", first_line(&out)));
-    }
-    let (ok, out) = vbox(&[
-        "storageattach", VM_NAME, "--storagectl", "SATA", "--port", "0", "--device", "0", "--type", "hdd", "--medium", &vdi_s,
-    ]);
-    if !ok {
-        return Err(format!("Could not attach the Android disk: {}", first_line(&out)));
-    }
-    vbox(&["setextradata", "global", "GUI/SuppressMessages", "all"]);
-    vbox(&["setextradata", VM_NAME, "GUI/LastCloseAction", "SaveState"]);
-    Ok(())
-}
-
-fn apply_settings(cfg: &Cfg) {
     let ram = cfg.ram_mb.to_string();
     let cpus = cfg.cpus.to_string();
-    let vram = cfg.vram_mb.to_string();
-    let gfx = match cfg.graphics.as_str() {
-        "vboxvga" | "vboxsvga" | "vmsvga" => cfg.graphics.clone(),
-        _ => "vmsvga".to_string(),
-    };
-    let on_off = |b: bool| if b { "on" } else { "off" };
-    modvm(&[&["--memory", &ram]]);
-    modvm(&[&["--cpus", &cpus]]);
-    modvm(&[&["--vram", &vram]]);
-    modvm(&[&["--graphicscontroller", &gfx]]);
-    modvm(&[&["--accelerate-3d", on_off(cfg.accel3d)], &["--accelerate3d", on_off(cfg.accel3d)]]);
-    modvm(&[&["--ioapic", "on"]]);
-    modvm(&[&["--nic1", "nat"]]);
-    modvm(&[&["--nic-type1", "82540EM"], &["--nictype1", "82540EM"]]);
-    // Port 5555 on this PC reaches Android's adb. Remove any old rule first, then add it.
-    modvm(&[&["--nat-pf1", "delete", "adb"], &["--natpf1", "delete", "adb"]]);
-    modvm(&[
-        &["--nat-pf1", "adb,tcp,127.0.0.1,5555,,5555"],
-        &["--natpf1", "adb,tcp,127.0.0.1,5555,,5555"],
+    let mut c = Command::new(exe);
+    c.args([
+        "-avd", VM_NAME, "-port", EMU_PORT, "-memory", &ram, "-cores", &cpus, "-gpu", &cfg.gpu, "-no-boot-anim",
+        "-netdelay", "none", "-netspeed", "full",
     ]);
-    modvm(&[&["--usb-ohci", "on"], &["--usbohci", "on"], &["--usb", "on"]]);
-    modvm(&[&["--mouse", "usbtablet"]]);
-    if cfg.audio {
-        modvm(&[
-            &["--audio-enabled", "on", "--audio-driver", "default", "--audio-controller", "ac97"],
-            &["--audio", "dsound", "--audiocontroller", "ac97"],
-        ]);
-    } else {
-        modvm(&[&["--audio-enabled", "off"], &["--audio", "none"]]);
+    if !cfg.audio {
+        c.arg("-no-audio");
+    }
+    c.env("ANDROID_SDK_ROOT", sdk())
+        .env("ANDROID_HOME", sdk())
+        .env("ANDROID_AVD_HOME", base().join("avd"));
+    no_window(&mut c).stdin(Stdio::null());
+    match fs::File::create(base().join("emulator.log")) {
+        Ok(f) => {
+            if let Ok(f2) = f.try_clone() {
+                c.stdout(Stdio::from(f2));
+            }
+            c.stderr(Stdio::from(f));
+        }
+        Err(_) => {
+            c.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
+    let child = c.spawn().map_err(|e| format!("Could not start the Android emulator: {}", e))?;
+    *CHILD.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+    Ok(())
+}
+
+// Runs once after Android has booted: on-screen Back/Home/Recents buttons and snappier animations.
+fn post_boot() {
+    adb(&["shell", "cmd", "overlay", "enable", "com.android.internal.systemui.navbar.threebutton"]);
+    for k in ["window_animation_scale", "transition_animation_scale", "animator_duration_scale"] {
+        adb(&["shell", "settings", "put", "global", k, "0.5"]);
     }
 }
 
-// Creates the machine on first use, and applies settings when they changed (only possible while off).
-fn configure_vm(cfg: &Cfg) -> Result<(), String> {
-    if !vbox_exe().exists() {
-        return Err("VirtualBox is not installed. Run install.bat again.".into());
+fn reap_child() {
+    let mut g = CHILD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = g.as_mut() {
+        if !matches!(c.try_wait(), Ok(None)) {
+            *g = None;
+        }
     }
-    let mut st = vm_state();
-    if st == "missing" {
-        create_vm()?;
-        st = vm_state();
-    }
-    if is_live(&st) {
-        return Ok(());
-    }
-    let sigfile = base().join("vm").join("vm_config.sig");
-    let want = cfg.sig();
-    if fs::read_to_string(&sigfile).map(|s| s == want).unwrap_or(false) {
-        return Ok(());
-    }
-    if st == "saved" || st == "aborted-saved" {
-        vbox(&["discardstate", VM_NAME]); // settings can't change while a saved state exists
-    }
-    apply_settings(cfg);
-    let _ = fs::write(&sigfile, want);
-    Ok(())
 }
 
 // Starts Android (or resumes it) and waits until it has booted. quiet = keep the window hidden.
 fn ensure_vm(quiet: bool) -> Result<(), String> {
-    let cfg = load_cfg();
-    configure_vm(&cfg)?;
-    let st = vm_state();
-    if st == "running" {
-        LIVE.store(true, Ordering::SeqCst);
-        return Ok(());
-    }
-    if st == "paused" {
-        vbox(&["controlvm", VM_NAME, "resume"]);
-        PAUSED.store(false, Ordering::SeqCst);
-        LIVE.store(true, Ordering::SeqCst);
-        adb_connect();
-        return Ok(());
-    }
-    PAUSED.store(false, Ordering::SeqCst);
-    if !is_live(&st) {
-        SHOWN.store(!quiet, Ordering::SeqCst);
-        let (ok, out) = vbox(&["startvm", VM_NAME, "--type", "gui"]);
-        if !ok {
-            SHOWN.store(false, Ordering::SeqCst);
-            return Err(format!("VirtualBox could not start Android: {}", first_line(&out)));
+    if vm_alive() {
+        if PAUSED.load(Ordering::SeqCst) {
+            adb_emu(&["avd", "start"]);
+            PAUSED.store(false, Ordering::SeqCst);
         }
+        LIVE.store(true, Ordering::SeqCst);
+        return Ok(());
+    }
+    reap_child();
+    let cfg = load_cfg();
+    PAUSED.store(false, Ordering::SeqCst);
+    SHOWN.store(!quiet, Ordering::SeqCst);
+    if let Err(e) = spawn_emulator(&cfg) {
+        SHOWN.store(false, Ordering::SeqCst);
+        return Err(e);
     }
     LIVE.store(true, Ordering::SeqCst);
     let t = Instant::now();
@@ -370,18 +249,19 @@ fn ensure_vm(quiet: bool) -> Result<(), String> {
                 hidden = true;
             }
         }
-        if t.elapsed() > Duration::from_secs(5) && !vm_alive() {
+        if !vm_alive() {
             SHOWN.store(false, Ordering::SeqCst);
             LIVE.store(false, Ordering::SeqCst);
-            return Err("Android stopped while starting (see apkdroid.log)".into());
+            reap_child();
+            return Err("The Android emulator stopped while starting. See emulator.log in the apkdroid folder.".into());
         }
-        adb_connect();
         if adb(&["shell", "getprop", "sys.boot_completed"]).trim() == "1" {
+            post_boot();
             return Ok(());
         }
-        if t.elapsed() > Duration::from_secs(240) {
+        if t.elapsed() > Duration::from_secs(300) {
             SHOWN.store(false, Ordering::SeqCst);
-            return Err("Android did not finish starting in 4 minutes".into());
+            return Err("Android did not finish starting in 5 minutes. See emulator.log.".into());
         }
         thread::sleep(Duration::from_millis(1000));
     }
@@ -393,6 +273,7 @@ fn show_inner() -> Result<(), String> {
     ensure_vm(false)?;
     let h = win::find_window(VM_NAME);
     if h != 0 {
+        win::set_vm_window(h);
         win::show(h, 5); // SW_SHOW
         win::show(h, 9); // SW_RESTORE
         win::foreground(h);
@@ -408,77 +289,50 @@ fn pause_inner() {
         win::show(h, 0); // SW_HIDE
     }
     SHOWN.store(false, Ordering::SeqCst);
-    if vm_state() == "running" {
-        vbox(&["controlvm", VM_NAME, "pause"]);
-        PAUSED.store(true, Ordering::SeqCst);
-        *PAUSED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    if vm_alive() && !PAUSED.load(Ordering::SeqCst) {
+        let out = adb_emu(&["avd", "stop"]);
+        if out.contains("OK") {
+            PAUSED.store(true, Ordering::SeqCst);
+            *PAUSED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        } else {
+            log(&format!("could not pause Android: {}", out.trim()));
+        }
     }
 }
 
 fn shutdown_inner() {
     LIVE.store(false, Ordering::SeqCst);
     SHOWN.store(false, Ordering::SeqCst);
-    PAUSED.store(false, Ordering::SeqCst);
     if vm_alive() {
-        let (ok, out) = vbox(&["controlvm", VM_NAME, "savestate"]);
-        if !ok {
-            log(&format!("savestate failed: {}", first_line(&out)));
-            vbox(&["controlvm", VM_NAME, "poweroff"]);
+        if PAUSED.load(Ordering::SeqCst) {
+            adb_emu(&["avd", "start"]);
         }
+        let saved = adb_emu(&["avd", "snapshot", "save", "default_boot"]);
+        if !saved.contains("OK") {
+            log(&format!("could not save snapshot: {}", saved.trim()));
+        }
+        adb_emu(&["kill"]);
+        let t = Instant::now();
+        while vm_alive() && t.elapsed() < Duration::from_secs(30) {
+            thread::sleep(Duration::from_millis(300));
+        }
+        let mut g = CHILD.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = g.as_mut() {
+            if matches!(c.try_wait(), Ok(None)) {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        *g = None;
     }
+    PAUSED.store(false, Ordering::SeqCst);
     let mut c = Command::new(adb_exe());
     c.arg("kill-server");
     run_out(&mut c);
 }
 
-// One-time: show Android, wait for the user to turn on USB debugging and allow this computer.
-fn setup_inner() -> Result<(), String> {
-    if vm_alive() {
-        shutdown_inner();
-    }
-    let cfg = load_cfg();
-    configure_vm(&cfg)?;
-    if vm_state() == "saved" {
-        vbox(&["discardstate", VM_NAME]);
-    }
-    let (ok, out) = vbox(&["startvm", VM_NAME, "--type", "gui"]);
-    if !ok {
-        return Err(format!("VirtualBox could not start Android: {}", first_line(&out)));
-    }
-    LIVE.store(true, Ordering::SeqCst);
-    SHOWN.store(true, Ordering::SeqCst);
-    win::balloon(
-        "apkdroid setup",
-        "Android is starting. Turn on USB debugging (Settings > Developer options) and tap Always allow.",
-    );
-    let t = Instant::now();
-    loop {
-        if !vm_alive() {
-            SHOWN.store(false, Ordering::SeqCst);
-            LIVE.store(false, Ordering::SeqCst);
-            return Err("Android window was closed before setup finished. Run setup again from the tray menu.".into());
-        }
-        adb_connect();
-        let mut c = Command::new(adb_exe());
-        c.arg("devices");
-        let devices = run_out(&mut c);
-        if devices.lines().any(|l| l.starts_with(ADB_ADDR) && l.trim_end().ends_with("device")) {
-            break;
-        }
-        if t.elapsed() > Duration::from_secs(1800) {
-            shutdown_inner();
-            return Err("Setup timed out. Run setup again from the tray menu.".into());
-        }
-        thread::sleep(Duration::from_secs(2));
-    }
-    shutdown_inner();
-    win::balloon("apkdroid", "Setup done. Double-click any .apk file to install it.");
-    Ok(())
-}
-
 fn app_inner(pkg: &str) -> Result<(), String> {
     show_inner()?;
-    adb_connect();
     adb(&["shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"]);
     Ok(())
 }
@@ -489,7 +343,6 @@ fn install_inner(apk: &str) -> Result<(), String> {
     }
     let was_shown = SHOWN.load(Ordering::SeqCst) && vm_alive();
     ensure_vm(!was_shown)?;
-    adb_connect();
 
     let mut c = Command::new(base().join("tools").join("aapt2.exe"));
     c.args(["dump", "badging", apk]);
@@ -649,7 +502,6 @@ fn dispatch(cmd: &str, arg: &str) {
         "toggle" => cmd_toggle(),
         "pause" => cmd_pause(),
         "shutdown" => cmd_shutdown(),
-        "setup" => with_op(setup_inner),
         "app" => with_op(move || app_inner(&arg)),
         "install" => with_op(move || install_inner(&arg)),
         "exit" => cmd_exit(),
@@ -657,16 +509,26 @@ fn dispatch(cmd: &str, arg: &str) {
     }
 }
 
+// Sends an Android key: 4 = Back, 3 = Home, 187 = Recent apps.
+fn android_key(code: u32) {
+    thread::spawn(move || {
+        adb(&["shell", "input", "keyevent", &code.to_string()]);
+    });
+}
+
 fn on_tray_event(id: u32) {
     thread::spawn(move || match id {
         1 => cmd_toggle(),
         10 => cmd_show(),
         11 => cmd_pause(),
+        20 => android_key(4),
+        21 => android_key(3),
+        22 => android_key(187),
         12 => cmd_shutdown(),
         13 => open_in_notepad("apkdroid.log"),
         14 => cmd_exit(),
-        15 => dispatch("setup", ""),
         16 => open_in_notepad("config.txt"),
+        17 => open_in_notepad("emulator.log"),
         _ => {}
     });
 }
@@ -686,6 +548,9 @@ fn poll_loop() {
         // Minimized = switched back to Windows = pause Android.
         if SHOWN.load(Ordering::SeqCst) && !PAUSED.load(Ordering::SeqCst) {
             let h = win::find_window(VM_NAME);
+            if h != 0 {
+                win::set_vm_window(h);
+            }
             if h != 0 && win::is_iconic(h) {
                 pause_inner();
                 continue;
@@ -694,20 +559,17 @@ fn poll_loop() {
         if tick % 10 != 0 {
             continue;
         }
-        let st = vm_state();
-        let now = is_live(&st);
-        if LIVE.load(Ordering::SeqCst) && !now {
+        let alive = vm_alive();
+        if LIVE.load(Ordering::SeqCst) && !alive {
             LIVE.store(false, Ordering::SeqCst);
             SHOWN.store(false, Ordering::SeqCst);
             PAUSED.store(false, Ordering::SeqCst);
-            log(&format!("Android stopped on its own (state: {})", st));
+            reap_child();
+            log("Android stopped on its own");
             win::balloon("apkdroid", "Android stopped. Click the tray icon to start it again.");
             continue;
         }
-        if now {
-            LIVE.store(true, Ordering::SeqCst);
-        }
-        if st == "paused" && auto_min > 0 {
+        if alive && PAUSED.load(Ordering::SeqCst) && auto_min > 0 {
             let since = *PAUSED_AT.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(t) = since {
                 if t.elapsed() > Duration::from_secs(auto_min * 60) {
@@ -737,12 +599,12 @@ fn send(cmd: &str, arg: &str) -> bool {
 }
 
 fn run_tray(listener: TcpListener, cmd: String, arg: String) {
-    // If an earlier run crashed and left Android running, put it away so we start clean.
+    // If an earlier run crashed and left the emulator running, put it away so we start clean.
     thread::spawn(|| {
         let _g = OP.lock().unwrap_or_else(|e| e.into_inner());
-        if vm_alive() {
-            log("closing Android left over from an earlier run");
-            shutdown_inner();
+        if adb(&["get-state"]).trim() == "device" {
+            log("closing an Android emulator left over from an earlier run");
+            adb_emu(&["kill"]);
         }
     });
     thread::spawn(move || {
@@ -754,7 +616,7 @@ fn run_tray(listener: TcpListener, cmd: String, arg: String) {
     if !cmd.is_empty() {
         thread::spawn(move || dispatch(&cmd, &arg));
     }
-    win::run_tray(on_tray_event); // blocks until exit
+    win::run_tray(on_tray_event, android_key); // blocks until exit
 }
 
 fn register() {
@@ -777,7 +639,6 @@ fn main() {
     }
     let (c, arg) = match cmd {
         "install" => ("install", arg),
-        "setup" | "firstrun" => ("setup", String::new()),
         "app" | "launch" => ("app", arg),
         "" => ("", String::new()),
         _ => ("show", String::new()),
@@ -793,7 +654,7 @@ fn main() {
     }
 }
 
-// ---------------------------------------------------------------- Windows glue (tray icon, windows)
+// ---------------------------------------------------------------- Windows glue (tray icon, windows, keys)
 
 #[cfg(windows)]
 mod win {
@@ -865,6 +726,14 @@ mod win {
         guid: Guid,
         balloon_icon: isize,
     }
+    #[repr(C)]
+    struct KbdLl {
+        vk_code: u32,
+        scan_code: u32,
+        flags: u32,
+        time: u32,
+        extra: usize,
+    }
 
     #[link(name = "user32")]
     extern "system" {
@@ -898,6 +767,14 @@ mod win {
         fn GetWindowTextW(h: Hwnd, buf: *mut u16, max: i32) -> i32;
         fn ShowWindow(h: Hwnd, cmd: i32) -> i32;
         fn IsIconic(h: Hwnd) -> i32;
+        fn GetForegroundWindow() -> Hwnd;
+        fn SetWindowsHookExW(
+            id: i32,
+            proc_: Option<unsafe extern "system" fn(i32, usize, isize) -> isize>,
+            inst: isize,
+            thread: u32,
+        ) -> isize;
+        fn CallNextHookEx(h: isize, code: i32, wp: usize, lp: isize) -> isize;
     }
     #[link(name = "shell32")]
     extern "system" {
@@ -909,7 +786,13 @@ mod win {
     }
 
     static TRAY: AtomicIsize = AtomicIsize::new(0);
+    static VM_HWND: AtomicIsize = AtomicIsize::new(0);
     static HANDLER: OnceLock<fn(u32)> = OnceLock::new();
+    static KEY_HANDLER: OnceLock<fn(u32)> = OnceLock::new();
+
+    pub fn set_vm_window(h: isize) {
+        VM_HWND.store(h, Ordering::SeqCst);
+    }
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -932,15 +815,50 @@ mod win {
         }
     }
 
+    // Esc = Back, F2 = Home, F3 = Recent apps, only while the Android window is in front.
+    fn key_to_android(vk: u32) -> u32 {
+        match vk {
+            0x1B => 4,   // VK_ESCAPE -> KEYCODE_BACK
+            0x71 => 3,   // VK_F2     -> KEYCODE_HOME
+            0x72 => 187, // VK_F3     -> KEYCODE_APP_SWITCH
+            _ => 0,
+        }
+    }
+
+    unsafe extern "system" fn kbd_proc(code: i32, wp: usize, lp: isize) -> isize {
+        if code >= 0 {
+            let kb = &*(lp as *const KbdLl);
+            let a = key_to_android(kb.vk_code);
+            if a != 0 {
+                let vm = VM_HWND.load(Ordering::SeqCst);
+                if vm != 0 && GetForegroundWindow() == vm {
+                    if wp == 0x100 || wp == 0x104 {
+                        // WM_KEYDOWN / WM_SYSKEYDOWN
+                        if let Some(f) = KEY_HANDLER.get() {
+                            f(a);
+                        }
+                    }
+                    return 1; // swallow, so Android doesn't also see the raw key
+                }
+            }
+        }
+        CallNextHookEx(0, code, wp, lp)
+    }
+
     unsafe fn popup(h: Hwnd) {
         let m = CreatePopupMenu();
         AppendMenuW(m, 0, 10, w("Open Android").as_ptr());
         AppendMenuW(m, 0, 11, w("Pause Android").as_ptr());
+        AppendMenuW(m, 0x800, 0, null());
+        AppendMenuW(m, 0, 20, w("Back (Esc)").as_ptr());
+        AppendMenuW(m, 0, 21, w("Home (F2)").as_ptr());
+        AppendMenuW(m, 0, 22, w("Recent apps (F3)").as_ptr());
+        AppendMenuW(m, 0x800, 0, null());
         AppendMenuW(m, 0, 12, w("Shut down Android (save and free memory)").as_ptr());
         AppendMenuW(m, 0x800, 0, null());
-        AppendMenuW(m, 0, 15, w("First-time setup (USB debugging)").as_ptr());
         AppendMenuW(m, 0, 16, w("Open settings (RAM, CPU, graphics)").as_ptr());
         AppendMenuW(m, 0, 13, w("Open log").as_ptr());
+        AppendMenuW(m, 0, 17, w("Open emulator log").as_ptr());
         AppendMenuW(m, 0, 14, w("Exit").as_ptr());
         let mut p = Point { x: 0, y: 0 };
         GetCursorPos(&mut p);
@@ -965,10 +883,12 @@ mod win {
         DefWindowProcW(h, m, wp, lp)
     }
 
-    pub fn run_tray(handler: fn(u32)) {
+    pub fn run_tray(handler: fn(u32), key_handler: fn(u32)) {
         unsafe {
             let _ = HANDLER.set(handler);
+            let _ = KEY_HANDLER.set(key_handler);
             let inst = GetModuleHandleW(null());
+            SetWindowsHookExW(13, Some(kbd_proc), inst, 0); // WH_KEYBOARD_LL
             let class = w("ApkdroidTrayWindow");
             let wc = WndClassW {
                 style: 0,
@@ -1035,8 +955,8 @@ mod win {
         let n = GetWindowTextW(h, buf.as_mut_ptr(), 256);
         if n > 0 {
             let t = String::from_utf16_lossy(&buf[..n as usize]);
-            // VirtualBox titles its window "<machine name> [Running] - Oracle VirtualBox".
-            if t.contains("VirtualBox") && t.contains(&f.name) {
+            // The emulator titles its window "Android Emulator - <avd name>:<port>".
+            if t.contains("Android Emulator") && t.contains(&f.name) {
                 f.found = h;
                 return 0; // stop
             }
@@ -1069,7 +989,8 @@ mod win {
 // Stand-ins so the program logic can be compile-checked on non-Windows machines.
 #[cfg(not(windows))]
 mod win {
-    pub fn run_tray(_h: fn(u32)) {
+    pub fn set_vm_window(_h: isize) {}
+    pub fn run_tray(_h: fn(u32), _k: fn(u32)) {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(3600));
         }
